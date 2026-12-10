@@ -1342,11 +1342,20 @@ class PictMeadowEntityProvider extends libFableServiceBase
 	 *      }
 	 * }
 	 *
+	 * Set "ClearOutputRecordset": true to empty the output recordset (and every OutputRecordsetAddressMapping target)
+	 * before projecting, so the output holds exactly the current input records instead of accumulating rows whose
+	 * input record has gone. The arrays are emptied in place, so existing references stay valid. When several
+	 * entries project into the same output, set it on the first one only.
+	 *
 	 * @param {Record<string, any>} pConfiguration - The configuration object for the dataset projection.
 	 * @param {Record<string, any>} pContext - The context object to use when parsing the record prototype template and resolving the output recordset address mapping.
 	 */
 	projectDataset(pConfiguration, pContext)
 	{
+		if (pConfiguration.ClearOutputRecordset)
+		{
+			this._clearProjectedRecordsets(pConfiguration, pContext);
+		}
 		let tmpInputRecordset = this.fable.manifest.getValueByHash(pContext, pConfiguration.InputRecordsetAddress);
 		if (tmpInputRecordset == null || typeof tmpInputRecordset !== 'object')
 		{
@@ -1408,6 +1417,33 @@ class PictMeadowEntityProvider extends libFableServiceBase
 				const tmpOutputFieldAddress = tmpRecordFieldMapping[tmpInputFieldAddress];
 				const tmpInputFieldValue = this.fable.manifest.getValueByHash(Object.assign({ InputRecord: tmpInputRecord }, pContext), tmpInputFieldAddress);
 				this.fable.manifest.setValueByHash(Object.assign({ OutputRecord: tmpOutputRecord }, pContext), tmpOutputFieldAddress, tmpInputFieldValue);
+			}
+		}
+	}
+
+	/**
+	 * Empty the default output recordset and every mapped output recordset of a dataset projection.
+	 *
+	 * @param {Record<string, any>} pConfiguration - The configuration object for the dataset projection.
+	 * @param {Record<string, any>} pContext - The context object to resolve the output addresses against.
+	 */
+	_clearProjectedRecordsets(pConfiguration, pContext)
+	{
+		const tmpOutputAddresses = [ pConfiguration.OutputRecordsetAddress ];
+		if (pConfiguration.OutputRecordsetAddressMapping && typeof pConfiguration.OutputRecordsetAddressMapping === 'object')
+		{
+			tmpOutputAddresses.push(...Object.values(pConfiguration.OutputRecordsetAddressMapping));
+		}
+		for (const tmpOutputAddress of tmpOutputAddresses)
+		{
+			if (!tmpOutputAddress)
+			{
+				continue;
+			}
+			const tmpOutputRecordset = this.fable.manifest.getValueByHash(pContext, tmpOutputAddress);
+			if (Array.isArray(tmpOutputRecordset))
+			{
+				tmpOutputRecordset.length = 0;
 			}
 		}
 	}

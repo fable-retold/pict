@@ -270,6 +270,75 @@ suite(
 						Expect(testPict.AppData.SciFiBooks[0].IDComic).to.equal(3);
 					}
 				);
+				test(
+					'ProjectDataset keeps rows whose input record is gone unless ClearOutputRecordset is set.',
+					function()
+					{
+						const testPict = new libPict(_MockSettings);
+						testPict.AppData.Comics =
+						[
+							{ IDComic: 1, Name: 'Batman', InStock: true },
+							{ IDComic: 2, Name: 'Superman', InStock: true },
+						];
+						const tmpProjection =
+						{
+							"Type": "ProjectDataset",
+							"InputRecordsetAddress": "AppData.Comics[]<<~?InStock,TRUE,?~>>",
+							"OutputRecordsetAddress": "AppData.InStockBooks",
+							"RecordPrototypeAddress": "OutputRecordset[]<<~?IDComic,==,{~D:Record.InputRecord.IDComic~}?~>>",
+							"RecordFieldMapping": { "Default": { "InputRecord.Name": "OutputRecord.Title", "InputRecord.IDComic": "OutputRecord.IDComic" } }
+						};
+						testPict.EntityProvider.processBundle([ tmpProjection ]);
+						const tmpOutput = testPict.AppData.InStockBooks;
+						Expect(tmpOutput.length).to.equal(2);
+
+						testPict.AppData.Comics[1].InStock = false;
+						testPict.EntityProvider.processBundle([ tmpProjection ]);
+						Expect(testPict.AppData.InStockBooks.length).to.equal(2);
+
+						testPict.EntityProvider.processBundle([ Object.assign({}, tmpProjection, { ClearOutputRecordset: true }) ]);
+						Expect(testPict.AppData.InStockBooks).to.equal(tmpOutput);
+						Expect(testPict.AppData.InStockBooks.length).to.equal(1);
+						Expect(testPict.AppData.InStockBooks[0].Title).to.equal('Batman');
+					}
+				);
+				test(
+					'ClearOutputRecordset empties mapped outputs too, and only the first of several entries into one output should carry it.',
+					function()
+					{
+						const testPict = new libPict(_MockSettings);
+						testPict.AppData.Comics =
+						[
+							{ IDComic: 1, Name: 'Batman', InStock: true, Genres: [ 'Action' ] },
+							{ IDComic: 3, Name: 'Non Action Comic Book', InStock: true, Genres: [ 'Slice of Life' ] },
+						];
+						testPict.AppData.Magazines = [ { IDComic: 9, Name: 'Monthly Digest' } ];
+						testPict.AppData.ActionBooks = [ { IDComic: 2, Title: 'Superman' } ];
+						testPict.AppData.Shelf = [ { IDComic: 7, Title: 'Removed Earlier' } ];
+						const tmpMapping = { "InputRecord.Name": "OutputRecord.Title", "InputRecord.IDComic": "OutputRecord.IDComic" };
+						testPict.EntityProvider.processBundle(
+						[
+							{
+								"Type": "ProjectDataset",
+								"ClearOutputRecordset": true,
+								"InputRecordsetAddress": "AppData.Comics",
+								"OutputRecordsetAddress": "AppData.Shelf",
+								"OutputRecordsetAddressMapping": { "InputRecord.Genres[],AnyContains,Action": "AppData.ActionBooks" },
+								"RecordPrototypeAddress": "OutputRecordset[]<<~?IDComic,==,{~D:Record.InputRecord.IDComic~}?~>>",
+								"RecordFieldMapping": { "AppData.ActionBooks": tmpMapping, "Default": tmpMapping }
+							},
+							{
+								"Type": "ProjectDataset",
+								"InputRecordsetAddress": "AppData.Magazines",
+								"OutputRecordsetAddress": "AppData.Shelf",
+								"RecordPrototypeAddress": "OutputRecordset[]<<~?IDComic,==,{~D:Record.InputRecord.IDComic~}?~>>",
+								"RecordFieldMapping": { "Default": tmpMapping }
+							}
+						]);
+						Expect(testPict.AppData.ActionBooks.map((pRecord) => pRecord.Title)).to.deep.equal([ 'Batman' ]);
+						Expect(testPict.AppData.Shelf.map((pRecord) => pRecord.Title)).to.deep.equal([ 'Non Action Comic Book', 'Monthly Digest' ]);
+					}
+				);
 			}
 		);
 		suite(
