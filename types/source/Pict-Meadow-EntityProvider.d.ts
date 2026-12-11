@@ -406,10 +406,22 @@ declare class PictMeadowEntityProvider {
      *      }
      * }
      *
+     * Set "ClearOutputRecordset": true to empty the output recordset (and every OutputRecordsetAddressMapping target)
+     * before projecting, so the output holds exactly the current input records instead of accumulating rows whose
+     * input record has gone. The arrays are emptied in place, so existing references stay valid. When several
+     * entries project into the same output, set it on the first one only.
+     *
      * @param {Record<string, any>} pConfiguration - The configuration object for the dataset projection.
      * @param {Record<string, any>} pContext - The context object to use when parsing the record prototype template and resolving the output recordset address mapping.
      */
     projectDataset(pConfiguration: Record<string, any>, pContext: Record<string, any>): void;
+    /**
+     * Empty the default output recordset and every mapped output recordset of a dataset projection.
+     *
+     * @param {Record<string, any>} pConfiguration - The configuration object for the dataset projection.
+     * @param {Record<string, any>} pContext - The context object to resolve the output addresses against.
+     */
+    _clearProjectedRecordsets(pConfiguration: Record<string, any>, pContext: Record<string, any>): void;
     /**
      * @param {Record<string, any>} pConfiguration - The configuration object for the dataset projection.
      * @param {Record<string, any>} pContext - The context object to use when resolving the output recordset address mapping.
