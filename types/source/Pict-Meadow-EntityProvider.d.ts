@@ -17,6 +17,23 @@ declare class PictMeadowEntityProvider {
     recordCache: Record<string, any>;
     /** @type {Record<string, import('cachetrax')>} */
     recordSetCache: Record<string, any>;
+    /**
+     * Reads in flight, per cache bucket, so callers asking for the same record or set while it is being
+     * fetched wait on that one request instead of each sending their own. Keyed by the bucket object, so a
+     * bucket that is cleared or replaced never hands an older read to a later caller.
+     * @type {WeakMap<Object, Map<string, { Generation: number, StartedAt: number, Waiters: Array<Function> }>>}
+     */
+    _inFlightReads: WeakMap<any, Map<string, {
+        Generation: number;
+        StartedAt: number;
+        Waiters: Array<Function>;
+    }>>;
+    /**
+     * Per cache bucket, bumped whenever an entry is expired; a caller only joins a read started in the same
+     * generation, so a read begun before an expire is not handed to a caller that arrives after it.
+     * @type {WeakMap<Object, number>}
+     */
+    _cacheGenerations: WeakMap<any, number>;
     entityColumnTranslations: {
         CreatingIDUser: string;
         UpdatingIDUser: string;
@@ -92,11 +109,11 @@ declare class PictMeadowEntityProvider {
      * additionally caches the entity as not supporting Query.
      *
      * @param {string} pEntity - The entity name.
-     * @param {string} [pURLPrefix] - The URL prefix in play.
+     * @param {string} pURLPrefix - The URL prefix in play.
      * @param {(pError: Error|null, pSchema: Record<string, any>|null, pOutcome?: 'Schema'|'Absent'|'Failed') => void} fCallback - Completion callback; pOutcome is the `_classifySchemaResponse` verdict.
      * @return {void}
      */
-    getEntitySchema(pEntity: string, pURLPrefix?: string, fCallback: (pError: Error | null, pSchema: Record<string, any> | null, pOutcome?: "Schema" | "Absent" | "Failed") => void): void;
+    getEntitySchema(pEntity: string, pURLPrefix: string, fCallback: (pError: Error | null, pSchema: Record<string, any> | null, pOutcome?: "Schema" | "Absent" | "Failed") => void): void;
     /**
      * Classify a `<Entity>/Schema` response.
      *
@@ -331,6 +348,32 @@ declare class PictMeadowEntityProvider {
      * @param {string} [pScope] - Optional cache scope to namespace the bucket.
      */
     initializeCache(pEntity: string, pScope?: string): void;
+    /**
+     * Count expiries on a cache bucket, so in-flight reads started before one are not shared after it.
+     * @param {Object} pBucket - A cache bucket from initializeCache.
+     */
+    _trackCacheGeneration(pBucket: any): void;
+    /**
+     * A copy of a read's result for a caller that joined the read, so callers that modify what they receive don't
+     * affect each other, as when each sent its own request.
+     * @param {any} pValue - The result (a record, or an array of records).
+     * @return {any} A deep copy, or the value itself when it isn't an object.
+     */
+    _copyReadResult(pValue: any): any;
+    /**
+     * Share one read among the callers asking for the same thing while it is in flight. Call it after a cache
+     * miss: it returns null when the caller has been added to a read already in flight (its callback runs when
+     * that read answers), and otherwise the callback the new read must answer, which answers every caller that
+     * joined in the meantime. The caller that started the read receives its response; each caller that joined
+     * receives its own copy. A read is only joined within `sharedReadWindowMs` of its start, so a request that hangs
+     * doesn't hold later callers.
+     *
+     * @param {Object} pBucket - The cache bucket the read would fill.
+     * @param {string} pKey - Identifies the read within the bucket (record id, or filter plus read options).
+     * @param {Function} fCallback - The caller's callback.
+     * @return {Function|null} The callback for a new read, or null when the caller joined one in flight.
+     */
+    _shareInFlightRead(pBucket: any, pKey: string, fCallback: Function): Function | null;
     /**
      * Clear every cache bucket (record + record-set + Bundle map) belonging to a
      * scope. Recordset lists call this at the start of each load (fresh prefetch,

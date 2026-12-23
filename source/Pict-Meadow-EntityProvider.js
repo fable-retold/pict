@@ -20,6 +20,9 @@ const QUERY_ENDPOINT_MIN_VERSION_BY_MAJOR =
  */
 const MEADOW_READ_ROUTE_PATTERN = /\/Query(?:$|[/?])/;
 
+/** How long after a shared read starts other callers may join it, by default. */
+const DEFAULT_SHARED_READ_WINDOW_MS = 10000;
+
 class PictMeadowEntityProvider extends libFableServiceBase
 {
 	constructor(pFable, pOptions, pServiceHash)
@@ -63,6 +66,14 @@ class PictMeadowEntityProvider extends libFableServiceBase
 				: 4;
 		}
 
+		// How long after a read starts other callers may join it (see _shareInFlightRead); after that they send their own.
+		if (typeof this.options.sharedReadWindowMs !== 'number')
+		{
+			this.options.sharedReadWindowMs = (typeof this.fable.settings.PictSharedReadWindowMs === 'number')
+				? this.fable.settings.PictSharedReadWindowMs
+				: DEFAULT_SHARED_READ_WINDOW_MS;
+		}
+
 		if (typeof this.options.maxBundleConcurrency !== 'number')
 		{
 			this.options.maxBundleConcurrency = (typeof this.fable.settings.PictDefaultMaxBundleConcurrency === 'number')
@@ -77,6 +88,20 @@ class PictMeadowEntityProvider extends libFableServiceBase
 		this.recordCache = {};
 		/** @type {Record<string, import('cachetrax')>} */
 		this.recordSetCache = {};
+
+		/**
+		 * Reads in flight, per cache bucket, so callers asking for the same record or set while it is being
+		 * fetched wait on that one request instead of each sending their own. Keyed by the bucket object, so a
+		 * bucket that is cleared or replaced never hands an older read to a later caller.
+		 * @type {WeakMap<Object, Map<string, { Generation: number, StartedAt: number, Waiters: Array<Function> }>>}
+		 */
+		this._inFlightReads = new WeakMap();
+		/**
+		 * Per cache bucket, bumped whenever an entry is expired; a caller only joins a read started in the same
+		 * generation, so a read begun before an expire is not handed to a caller that arrives after it.
+		 * @type {WeakMap<Object, number>}
+		 */
+		this._cacheGenerations = new WeakMap();
 
 		this.entityColumnTranslations = (
 			{
@@ -218,7 +243,7 @@ class PictMeadowEntityProvider extends libFableServiceBase
 	 * additionally caches the entity as not supporting Query.
 	 *
 	 * @param {string} pEntity - The entity name.
-	 * @param {string} [pURLPrefix] - The URL prefix in play.
+	 * @param {string} pURLPrefix - The URL prefix in play.
 	 * @param {(pError: Error|null, pSchema: Record<string, any>|null, pOutcome?: 'Schema'|'Absent'|'Failed') => void} fCallback - Completion callback; pOutcome is the `_classifySchemaResponse` verdict.
 	 * @return {void}
 	 */
@@ -899,6 +924,7 @@ class PictMeadowEntityProvider extends libFableServiceBase
 			// For now cache for 30 seconds.
 			this.recordCache[tmpCacheKey].maxAge = 30000;
 			this.recordCache[tmpCacheKey].maxLength = 10000;
+			this._trackCacheGeneration(this.recordCache[tmpCacheKey]);
 
 			this.fable.Bundle[tmpCacheKey] = this.recordCache[tmpCacheKey].RecordMap;
 		}
@@ -911,7 +937,121 @@ class PictMeadowEntityProvider extends libFableServiceBase
 			// For now cache for 10 seconds.
 			this.recordSetCache[tmpCacheKey].maxAge = 10000;
 			this.recordSetCache[tmpCacheKey].maxLength = 100;
+			this._trackCacheGeneration(this.recordSetCache[tmpCacheKey]);
 		}
+	}
+
+	/**
+	 * Count expiries on a cache bucket, so in-flight reads started before one are not shared after it.
+	 * @param {Object} pBucket - A cache bucket from initializeCache.
+	 */
+	_trackCacheGeneration(pBucket)
+	{
+		if (!pBucket || this._cacheGenerations.has(pBucket))
+		{
+			return;
+		}
+		this._cacheGenerations.set(pBucket, 0);
+		if (typeof pBucket.expire === 'function')
+		{
+			const fExpire = pBucket.expire.bind(pBucket);
+			pBucket.expire = (...pArgs) =>
+			{
+				this._cacheGenerations.set(pBucket, (this._cacheGenerations.get(pBucket) || 0) + 1);
+				return fExpire(...pArgs);
+			};
+		}
+	}
+
+	/**
+	 * A copy of a read's result for a caller that joined the read, so callers that modify what they receive don't
+	 * affect each other, as when each sent its own request.
+	 * @param {any} pValue - The result (a record, or an array of records).
+	 * @return {any} A deep copy, or the value itself when it isn't an object.
+	 */
+	_copyReadResult(pValue)
+	{
+		if (!pValue || (typeof pValue !== 'object'))
+		{
+			return pValue;
+		}
+		try
+		{
+			return (typeof structuredClone === 'function') ? structuredClone(pValue) : JSON.parse(JSON.stringify(pValue));
+		}
+		catch (pError)
+		{
+			return JSON.parse(JSON.stringify(pValue));
+		}
+	}
+
+	/**
+	 * Share one read among the callers asking for the same thing while it is in flight. Call it after a cache
+	 * miss: it returns null when the caller has been added to a read already in flight (its callback runs when
+	 * that read answers), and otherwise the callback the new read must answer, which answers every caller that
+	 * joined in the meantime. The caller that started the read receives its response; each caller that joined
+	 * receives its own copy. A read is only joined within `sharedReadWindowMs` of its start, so a request that hangs
+	 * doesn't hold later callers.
+	 *
+	 * @param {Object} pBucket - The cache bucket the read would fill.
+	 * @param {string} pKey - Identifies the read within the bucket (record id, or filter plus read options).
+	 * @param {Function} fCallback - The caller's callback.
+	 * @return {Function|null} The callback for a new read, or null when the caller joined one in flight.
+	 */
+	_shareInFlightRead(pBucket, pKey, fCallback)
+	{
+		if (!pBucket)
+		{
+			return fCallback;
+		}
+		this._trackCacheGeneration(pBucket);
+		const tmpGeneration = this._cacheGenerations.get(pBucket) || 0;
+		let tmpReads = this._inFlightReads.get(pBucket);
+		if (!tmpReads)
+		{
+			tmpReads = new Map();
+			this._inFlightReads.set(pBucket, tmpReads);
+		}
+		const tmpWindowMs = (typeof this.options.sharedReadWindowMs === 'number') ? this.options.sharedReadWindowMs : DEFAULT_SHARED_READ_WINDOW_MS;
+		const tmpExisting = tmpReads.get(pKey);
+		if (tmpExisting && (tmpExisting.Generation === tmpGeneration) && ((Date.now() - tmpExisting.StartedAt) < tmpWindowMs))
+		{
+			tmpExisting.Waiters.push(fCallback);
+			return null;
+		}
+		const tmpEntry = { Generation: tmpGeneration, StartedAt: Date.now(), Waiters: [ fCallback ] };
+		tmpReads.set(pKey, tmpEntry);
+		return (...pArgs) =>
+		{
+			if (tmpReads.get(pKey) === tmpEntry)
+			{
+				tmpReads.delete(pKey);
+			}
+			// One caller's callback throwing must not leave the others waiting; the first error still propagates.
+			let tmpFirstError = null;
+			for (let i = 0; i < tmpEntry.Waiters.length; i++)
+			{
+				try
+				{
+					tmpEntry.Waiters[i](...((i === 0) ? pArgs : pArgs.map((pArg, pIndex) => ((pIndex === 0) ? pArg : this._copyReadResult(pArg)))));
+				}
+				catch (pError)
+				{
+					if (tmpFirstError === null)
+					{
+						tmpFirstError = pError;
+					}
+					else
+					{
+						this.log.error(`A shared read's callback threw: ${(pError && pError.message) || pError}`);
+					}
+				}
+			}
+			if (tmpFirstError !== null)
+			{
+				throw tmpFirstError;
+			}
+		};
 	}
 
 	/**
@@ -2052,6 +2192,12 @@ class PictMeadowEntityProvider extends libFableServiceBase
 					return fCallback(null, tmpPossibleRecord);
 				}
 
+				const fAnswer = this._shareInFlightRead(this.recordCache[tmpCacheKey], `${this.options.urlPrefix}|${pIDRecord}`, fCallback);
+				if (!fAnswer)
+				{
+					return;
+				}
+
 				let tmpOptions = (
 					{
 						url: `${this.options.urlPrefix}${pEntity}/${pIDRecord}`
@@ -2073,7 +2219,7 @@ class PictMeadowEntityProvider extends libFableServiceBase
 						{
 							this.recordCache[tmpCacheKey].put(pBody, pIDRecord);
 						}
-						return fCallback(pError, pBody);
+						return fAnswer(pError, pBody);
 					});
 			}.bind(this));
 	}
@@ -2560,6 +2706,12 @@ class PictMeadowEntityProvider extends libFableServiceBase
 						{
 							return fCallback(null, tmpPossibleRecords);
 						}
+						const tmpReadKey = JSON.stringify([ tmpURLPrefix, postfix || '', Boolean(pOptions.NoCount), tmpProjection, pMeadowFilterExpression ]);
+						const fAnswer = this._shareInFlightRead(this.recordSetCache[tmpCacheKey], tmpReadKey, fCallback);
+						if (!fAnswer)
+						{
+							return;
+						}
 						if (pOptions.NoCount)
 						{
 							// Lazily load until we hit a not full page rather than using couns.
@@ -2578,7 +2730,7 @@ class PictMeadowEntityProvider extends libFableServiceBase
 									const tmpStatusCode = pDownloadResponse ? pDownloadResponse.statusCode : 'no response';
 									const tmpStatusDetail = pDownloadError ? (pDownloadError.message || pDownloadError) : (pDownloadResponse ? pDownloadResponse.statusMessage : '');
 									this.log.error(`Error getting entity set of [${pEntity}] filtered to [${this._describeFilter(pMeadowFilterExpression)}]: ${tmpStatusCode} ${tmpStatusDetail}`);
-									return fCallback(pDownloadError || new Error(`Error getting entity set of [${pEntity}] filtered to [${this._describeFilter(pMeadowFilterExpression)}]: ${tmpStatusCode} ${JSON.stringify(pDownloadBody || {})}`), []);
+									return fAnswer(pDownloadError || new Error(`Error getting entity set of [${pEntity}] filtered to [${this._describeFilter(pMeadowFilterExpression)}]: ${tmpStatusCode} ${JSON.stringify(pDownloadBody || {})}`), []);
 								}
 
 								returnSet = returnSet.concat(pDownloadBody);
@@ -2591,7 +2743,7 @@ class PictMeadowEntityProvider extends libFableServiceBase
 										this.recordSetCache[tmpCacheKey].put(returnSet, pMeadowFilterExpression);
 										this.cacheIndividualEntityRecords(pEntity, returnSet, tmpScope);
 									}
-									fCallback(null, returnSet);
+									fAnswer(null, returnSet);
 								}
 								else
 								{
@@ -2606,14 +2758,14 @@ class PictMeadowEntityProvider extends libFableServiceBase
 							{
 								if (pRecordCountError)
 								{
-									return fCallback(pRecordCountError);
+									return fAnswer(pRecordCountError);
 								}
 								let tmpRecordCount = pRecordCount;
 
 								if (isNaN(pRecordCount))
 								{
 									this.log.error(`Entity count did not return a number for [${pEntity}] filtered to [${this._describeFilter(pMeadowFilterExpression)}]... something is fatally wrong from the server accessed in getEntitySet call.`);
-									return fCallback(new Error('Entity count did not return a number in getEntitySet.'));
+									return fAnswer(new Error('Entity count did not return a number in getEntitySet.'));
 								}
 
 								let tmpDownloadBatchSize = this.options.downloadBatchSize;
@@ -2690,7 +2842,7 @@ class PictMeadowEntityProvider extends libFableServiceBase
 											this.cacheIndividualEntityRecords(pEntity, tmpEntitySet, tmpScope);
 										}
 
-										return fCallback(pFullDownloadError, tmpEntitySet);
+										return fAnswer(pFullDownloadError, tmpEntitySet);
 									})
 							}, postfix, pOptions.URLPrefix);
 					}.bind(this));
