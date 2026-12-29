@@ -1487,6 +1487,13 @@ class PictMeadowEntityProvider extends libFableServiceBase
 	 * input record has gone. The arrays are emptied in place, so existing references stay valid. When several
 	 * entries project into the same output, set it on the first one only.
 	 *
+	 * Set "SkipInputRecordsMatching": { "Address": "InputRecord.Tags", "Property": "Name", "Values": [ "Archived" ] }
+	 * to skip an input record, before any output record is found or created, when the value at Address equals any of
+	 * Values (the whole value, ignoring case). The value may be a scalar, a list of scalars, or a list of objects, where
+	 * Property names the field to compare. An array of rules skips a record when any rule matches. A record with nothing
+	 * at Address is kept. Skipping never removes an existing output record; pair it with ClearOutputRecordset for that.
+	 * When several entries project into the same output, set it on each of them.
+	 *
 	 * @param {Record<string, any>} pConfiguration - The configuration object for the dataset projection.
 	 * @param {Record<string, any>} pContext - The context object to use when parsing the record prototype template and resolving the output recordset address mapping.
 	 */
@@ -1513,6 +1520,10 @@ class PictMeadowEntityProvider extends libFableServiceBase
 		}
 		for (const tmpInputRecord of tmpInputRecordset)
 		{
+			if (pConfiguration.SkipInputRecordsMatching && this._isInputRecordSkipped(pConfiguration, pContext, tmpInputRecord))
+			{
+				continue;
+			}
 			let tmpOutputRecordset = tmpDefaultOutputRecordset;
 			let tmpOutputRecordsetAddressOverride;
 			if (typeof pConfiguration.OutputRecordsetAddressMapping === 'object')
@@ -1586,6 +1597,41 @@ class PictMeadowEntityProvider extends libFableServiceBase
 				tmpOutputRecordset.length = 0;
 			}
 		}
+	}
+
+	/**
+	 * Whether any SkipInputRecordsMatching rule of a dataset projection matches an input record.
+	 *
+	 * @param {Record<string, any>} pConfiguration - The configuration object for the dataset projection.
+	 * @param {Record<string, any>} pContext - The context object to resolve the rule addresses against.
+	 * @param {Record<string, any>} pInputRecord - The input record to check.
+	 *
+	 * @return {boolean} - True when the record should not be projected.
+	 */
+	_isInputRecordSkipped(pConfiguration, pContext, pInputRecord)
+	{
+		const tmpRules = Array.isArray(pConfiguration.SkipInputRecordsMatching) ? pConfiguration.SkipInputRecordsMatching : [ pConfiguration.SkipInputRecordsMatching ];
+		const tmpAddressSpace = Object.assign({ InputRecord: pInputRecord }, pContext);
+		for (const tmpRule of tmpRules)
+		{
+			if (!tmpRule || !tmpRule.Address || !Array.isArray(tmpRule.Values))
+			{
+				this.log.warn(`EntityBundleRequest ignored a SkipInputRecordsMatching rule because it needs an Address and an array of Values.`, { Rule: tmpRule });
+				continue;
+			}
+			const tmpAddressValue = this.fable.manifest.getValueByHash(tmpAddressSpace, tmpRule.Address);
+			const tmpCandidates = Array.isArray(tmpAddressValue) ? tmpAddressValue : [ tmpAddressValue ];
+			const tmpSkipValues = tmpRule.Values.map((pValue) => String(pValue).toLowerCase());
+			for (const tmpCandidate of tmpCandidates)
+			{
+				const tmpValue = (tmpRule.Property && tmpCandidate && typeof tmpCandidate === 'object') ? tmpCandidate[tmpRule.Property] : tmpCandidate;
+				if (tmpValue != null && tmpSkipValues.includes(String(tmpValue).toLowerCase()))
+				{
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	/**

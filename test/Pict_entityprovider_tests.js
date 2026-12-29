@@ -339,6 +339,88 @@ suite(
 						Expect(testPict.AppData.Shelf.map((pRecord) => pRecord.Title)).to.deep.equal([ 'Non Action Comic Book', 'Monthly Digest' ]);
 					}
 				);
+				test(
+					'SkipInputRecordsMatching skips input records by value.',
+					function()
+					{
+						const projectTitles = (pSkipRules) =>
+						{
+							const testPict = new libPict(_MockSettings);
+							testPict.AppData.Comics =
+							[
+								{ IDComic: 1, Name: 'Batman', Publisher: 'DC', Genres: [ 'Action', 'Sci-Fi' ], Tags: [ { Name: 'Signed' }, { Name: 'Archived: Water Damage' } ] },
+								{ IDComic: 2, Name: 'Spider-Man', Publisher: 'Marvel', Genres: [ 'Action' ], Tags: [ { Name: 'Archived' } ] },
+								{ IDComic: 3, Name: 'Quiet Days', Publisher: 'Indie', Genres: [ 'Slice of Life' ], Tags: [] },
+								{ IDComic: 4, Name: 'Untagged', Publisher: null }
+							];
+							const tmpProjection =
+							{
+								"Type": "ProjectDataset",
+								"InputRecordsetAddress": "AppData.Comics",
+								"OutputRecordsetAddress": "AppData.Shelf",
+								"RecordPrototypeAddress": "OutputRecordset[]<<~?IDComic,==,{~D:Record.InputRecord.IDComic~}?~>>",
+								"RecordFieldMapping": { "Default": { "InputRecord.Name": "OutputRecord.Title", "InputRecord.IDComic": "OutputRecord.IDComic" } }
+							};
+							if (pSkipRules)
+							{
+								tmpProjection.SkipInputRecordsMatching = pSkipRules;
+							}
+							testPict.EntityProvider.processBundle([ tmpProjection ]);
+							return testPict.AppData.Shelf.map((pRecord) => pRecord.Title);
+						};
+						const tmpAll = [ 'Batman', 'Spider-Man', 'Quiet Days', 'Untagged' ];
+
+						Expect(projectTitles()).to.deep.equal(tmpAll);
+						// A scalar, a list of scalars and a list of objects, all ignoring case
+						Expect(projectTitles({ Address: 'InputRecord.Publisher', Values: [ 'marvel' ] })).to.deep.equal([ 'Batman', 'Quiet Days', 'Untagged' ]);
+						Expect(projectTitles({ Address: 'InputRecord.IDComic', Values: [ '3' ] })).to.deep.equal([ 'Batman', 'Spider-Man', 'Untagged' ]);
+						Expect(projectTitles({ Address: 'InputRecord.Genres', Values: [ 'ACTION' ] })).to.deep.equal([ 'Quiet Days', 'Untagged' ]);
+						Expect(projectTitles({ Address: 'InputRecord.Tags', Property: 'Name', Values: [ 'archived' ] })).to.deep.equal([ 'Batman', 'Quiet Days', 'Untagged' ]);
+						// Any of several values; punctuation in a value is literal
+						Expect(projectTitles({ Address: 'InputRecord.Tags', Property: 'Name', Values: [ 'Archived', 'Archived: water damage' ] })).to.deep.equal([ 'Quiet Days', 'Untagged' ]);
+						// The whole value must match, and a missing or empty value never does
+						Expect(projectTitles({ Address: 'InputRecord.Genres', Values: [ 'Act' ] })).to.deep.equal(tmpAll);
+						Expect(projectTitles({ Address: 'InputRecord.Publisher', Values: [ 'null', 'undefined', '' ] })).to.deep.equal(tmpAll);
+						Expect(projectTitles({ Address: 'InputRecord.Missing.List', Property: 'Name', Values: [ 'Archived', 'undefined' ] })).to.deep.equal(tmpAll);
+						Expect(projectTitles({ Address: 'InputRecord.Genres', Values: [] })).to.deep.equal(tmpAll);
+						// Any rule of several
+						Expect(projectTitles([ { Address: 'InputRecord.Publisher', Values: [ 'DC' ] }, { Address: 'InputRecord.Tags', Property: 'Name', Values: [ 'Archived' ] } ])).to.deep.equal([ 'Quiet Days', 'Untagged' ]);
+						// A malformed rule is ignored
+						Expect(projectTitles([ { Address: 'InputRecord.Publisher' }, { Values: [ 'DC' ] }, null ])).to.deep.equal(tmpAll);
+					}
+				);
+				test(
+					'SkipInputRecordsMatching goes on every entry into an output, and leaves existing rows to ClearOutputRecordset.',
+					function()
+					{
+						const testPict = new libPict(_MockSettings);
+						testPict.AppData.Comics =
+						[
+							{ IDComic: 1, Name: 'Batman', Price: 5, Tags: [ { Name: 'Archived' } ] },
+							{ IDComic: 2, Name: 'Superman', Price: 7, Tags: [] }
+						];
+						const buildEntry = (pInputField, pOutputField, pOptions) => Object.assign(
+							{
+								"Type": "ProjectDataset",
+								"InputRecordsetAddress": "AppData.Comics",
+								"OutputRecordsetAddress": "AppData.Shelf",
+								"RecordPrototypeAddress": "OutputRecordset[]<<~?IDComic,==,{~D:Record.InputRecord.IDComic~}?~>>",
+								"RecordFieldMapping": { "Default": { [`InputRecord.${pInputField}`]: `OutputRecord.${pOutputField}`, "InputRecord.IDComic": "OutputRecord.IDComic" } }
+							}, pOptions);
+						const tmpSkip = { SkipInputRecordsMatching: { Address: 'InputRecord.Tags', Property: 'Name', Values: [ 'Archived' ] } };
+						const tmpSuperman = { IDComic: 2, Title: 'Superman', Cost: 7 };
+
+						testPict.AppData.Shelf = [ { IDComic: 1, Title: 'Old Title' } ];
+						testPict.EntityProvider.processBundle([ buildEntry('Name', 'Title', tmpSkip), buildEntry('Price', 'Cost', tmpSkip) ]);
+						Expect(testPict.AppData.Shelf).to.deep.equal([ { IDComic: 1, Title: 'Old Title' }, tmpSuperman ]);
+
+						testPict.EntityProvider.processBundle([ buildEntry('Name', 'Title', Object.assign({ ClearOutputRecordset: true }, tmpSkip)), buildEntry('Price', 'Cost', tmpSkip) ]);
+						Expect(testPict.AppData.Shelf).to.deep.equal([ tmpSuperman ]);
+
+						testPict.EntityProvider.processBundle([ buildEntry('Name', 'Title', Object.assign({ ClearOutputRecordset: true }, tmpSkip)), buildEntry('Price', 'Cost') ]);
+						Expect(testPict.AppData.Shelf.map((pRecord) => pRecord.IDComic)).to.deep.equal([ 2, 1 ]);
+					}
+				);
 			}
 		);
 		suite(
